@@ -45,5 +45,63 @@
 	<true/>
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
+
+	<key>NSPhotoLibraryUsageDescription</key>
+        <string>This app monitors your photo library to detect images imported from DSLR cameras via Canon Camera Connect, Nikon SnapBridge, Sony Imaging Edge, and other camera apps - even when the app is closed.</string>
+
+        <key>NSPhotoLibraryAddUsageDescription</key>
+        <string>This app needs to save processed versions of DSLR images to your photo library.</string>
+
+        <!-- Background Modes for monitoring -->
+        <key>UIBackgroundModes</key>
+        <array>
+            <string>fetch</string>
+            <string>processing</string>
+            <string>remote-notification</string>
+        </array>
+
+        <!-- Background Task Identifiers (iOS 13+) -->
+        <key>BGTaskSchedulerPermittedIdentifiers</key>
+        <array>
+            <string>com.example.rpt.imagewatch</string>
+        </array>
+
+        <!-- Allow app to run in background -->
+        <key>UIApplicationExitsOnSuspend</key>
+        <false/>
+
+        <!-- Query Schemes for DSLR Apps -->
+        <key>LSApplicationQueriesSchemes</key>
+        <array>
+            <string>canonconnect</string>
+            <string>snapbridge</string>
+            <string>imagingedge</string>
+            <string>playmemories</string>
+            <string>fujifilmremote</string>
+            <string>olympusshare</string>
+            <string>panasonicimage</string>
+        </array>
+
+        <!-- Support for file types -->
+        <key>CFBundleDocumentTypes</key>
+        <array>
+            <dict>
+                <key>CFBundleTypeName</key>
+                <string>Image</string>
+                <key>LSHandlerRank</key>
+                <string>Alternate</string>
+                <key>LSItemContentTypes</key>
+                <array>
+                    <string>public.image</string>
+                    <string>public.jpeg</string>
+                    <string>public.png</string>
+                </array>
+            </dict>
+        </array>
+
+        <!-- Notification permissions -->
+        <key>NSUserNotificationsUsageDescription</key>
+        <string>Get notified when new DSLR photos are detected, even when the app is closed.</string>
+
 </dict>
 </plist>

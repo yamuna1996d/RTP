@@ -1,393 +1,351 @@
-import 'dart:io';
 import 'dart:async';
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:permission_handler/permission_handler.dart';
+import 'package:device_info_plus/device_info_plus.dart';
 
 void main() {
-  runApp(const MyApp());
+  runApp(MyApp());
 }
 
 class MyApp extends StatelessWidget {
-  const MyApp({Key? key}) : super(key: key);
-
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'Image Watcher Pro',
-      debugShowCheckedModeBanner: false,
+      title: 'DSLR Image Watcher',
       theme: ThemeData(
         primarySwatch: Colors.blue,
         useMaterial3: true,
       ),
-      darkTheme: ThemeData.dark().copyWith(
-        useMaterial3: true,
-      ),
-      home: const ImageWatcherPage(),
+      home: DSLRImageWatcherHome(),
     );
   }
 }
 
-class ImageWatcherPage extends StatefulWidget {
-  const ImageWatcherPage({Key? key}) : super(key: key);
-
+class DSLRImageWatcherHome extends StatefulWidget {
   @override
-  State<ImageWatcherPage> createState() => _ImageWatcherPageState();
+  _DSLRImageWatcherHomeState createState() => _DSLRImageWatcherHomeState();
 }
 
-class _ImageWatcherPageState extends State<ImageWatcherPage> with WidgetsBindingObserver {
-  static const platform = MethodChannel('image_watcher_service');
-
-  bool _isWatching = false;
-  bool _isLoading = false;
-  List<String> _processedImages = [];
-  final TextEditingController _pathController = TextEditingController();
-  Timer? _autoRefreshTimer;
-  int _imageCount = 0;
-
-  // Predefined camera paths
-  final List<Map<String, String>> _cameraFolders = [
-    {'name': 'Camera', 'path': '/storage/emulated/0/DCIM/Camera'},
-    {'name': 'Screenshots', 'path': '/storage/emulated/0/Pictures/Screenshots'},
-    {'name': 'WhatsApp Images', 'path': '/storage/emulated/0/WhatsApp/Media/WhatsApp Images'},
-    {'name': 'Instagram', 'path': '/storage/emulated/0/DCIM/Instagram'},
-    {'name': 'Downloads', 'path': '/storage/emulated/0/Download'},
-  ];
+class _DSLRImageWatcherHomeState extends State<DSLRImageWatcherHome> with WidgetsBindingObserver {
+  final List<DSLRImage> _images = [];
+  late DSLRImageWatcher _watcher;
+  bool _isServiceRunning = false;
+  bool _hasPermissions = false;
+  String _statusMessage = '';
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _pathController.text = _cameraFolders[0]['path']!;
-    _initialize();
+    _checkAndRequestPermissions();
   }
 
-  Future<void> _initialize() async {
-    await _checkWatchingStatus();
-    await _loadProcessedImages();
-
-    // Start auto-refresh timer if watching
-    if (_isWatching) {
-      _startAutoRefresh();
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    if (_isServiceRunning) {
+      _watcher.dispose();
     }
+    super.dispose();
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) {
-      // Refresh images when app comes to foreground
-      _loadProcessedImages();
+    if (state == AppLifecycleState.resumed && _isServiceRunning) {
+      // App returned to foreground, check for new images
+      _loadPendingImages();
     }
   }
 
-  void _startAutoRefresh() {
-    _autoRefreshTimer?.cancel();
-    _autoRefreshTimer = Timer.periodic(const Duration(seconds: 5), (timer) {
-      if (_isWatching && mounted) {
-        _loadProcessedImages(silent: true);
+  Future<void> _checkAndRequestPermissions() async {
+    bool granted = false;
+
+    if (Platform.isAndroid) {
+      granted = await _requestAndroidPermissions();
+    } else if (Platform.isIOS) {
+      granted = await _requestIOSPermissions();
+    }
+
+    setState(() {
+      _hasPermissions = granted;
+    });
+
+    if (granted) {
+      _initializeWatcher();
+    }
+  }
+
+  Future<bool> _requestAndroidPermissions() async {
+    final androidInfo = await DeviceInfoPlugin().androidInfo;
+    final sdkInt = androidInfo.version.sdkInt;
+
+    if (sdkInt >= 33) {
+      // Android 13+
+      final status = await Permission.photos.request();
+      if (status.isGranted) {
+        await Permission.notification.request();
+        return true;
       }
+    } else if (sdkInt >= 30) {
+      // Android 11-12
+      var status = await Permission.manageExternalStorage.request();
+      if (!status.isGranted) {
+        status = await Permission.storage.request();
+      }
+      return status.isGranted;
+    } else {
+      // Android 10 and below
+      final status = await Permission.storage.request();
+      return status.isGranted;
+    }
+
+    return false;
+  }
+
+  Future<bool> _requestIOSPermissions() async {
+    // iOS: Request photo library permission
+    var status = await Permission.photos.request();
+
+    if (status.isDenied || status.isPermanentlyDenied) {
+      // Show alert to open settings
+      setState(() {
+        _statusMessage = 'Please enable Photo Library access in Settings';
+      });
+      return false;
+    }
+
+    return status.isGranted || status.isLimited;
+  }
+
+  Future<void> _initializeWatcher() async {
+    bool running = false;
+    try {
+      running = await DSLRImageWatcher.platform.invokeMethod('checkServiceRunning') ?? false;
+    } catch (e) {
+      print('Error checking service running: $e');
+    }
+
+    _watcher = DSLRImageWatcher(
+      onNewImage: (image) {
+        setState(() {
+          if (!_images.any((img) => img.originalPath == image.originalPath)) {
+            _images.insert(0, image);
+          }
+        });
+        _showNewImageNotification(image);
+      },
+    );
+
+    setState(() {
+      _isServiceRunning = running;
+    });
+
+    if (!running) {
+      await _startWatcher();
+    } else {
+      await _watcher.setupListener();
+      await Future.delayed(Duration(milliseconds: 200));
+      await _loadPendingImages();
+    }
+  }
+
+  Future<void> _loadPendingImages() async {
+    try {
+      final List<dynamic>? pendingList = await DSLRImageWatcher.platform.invokeMethod('getPendingImages');
+
+      if (pendingList != null && pendingList.isNotEmpty) {
+        print('Loading ${pendingList.length} pending images');
+        setState(() {
+          for (var imageMap in pendingList) {
+            final image = DSLRImage.fromMap(Map<String, dynamic>.from(imageMap));
+            if (!_images.any((img) => img.originalPath == image.originalPath)) {
+              _images.insert(0, image);
+            }
+          }
+        });
+      }
+    } catch (e) {
+      print('Error loading pending images: $e');
+    }
+  }
+
+  Future<void> _startWatcher() async {
+    await _watcher.startWatching();
+    setState(() {
+      _isServiceRunning = true;
+      _statusMessage = Platform.isIOS
+          ? 'Monitoring photo library for DSLR imports'
+          : 'Monitoring DSLR folders';
     });
   }
 
-  void _stopAutoRefresh() {
-    _autoRefreshTimer?.cancel();
-    _autoRefreshTimer = null;
+  Future<void> _stopWatcher() async {
+    await _watcher.stopWatching();
+    setState(() {
+      _isServiceRunning = false;
+      _statusMessage = 'Service paused';
+    });
   }
 
-  Future<void> _checkWatchingStatus() async {
-    try {
-      final isWatching = await platform.invokeMethod('isWatching');
-      if (mounted) {
-        setState(() {
-          _isWatching = isWatching ?? false;
-        });
-      }
-    } catch (e) {
-      debugPrint('Error checking watching status: $e');
-    }
-  }
-
-  Future<void> _loadProcessedImages({bool silent = false}) async {
-    try {
-      final List<dynamic> images = await platform.invokeMethod('getProcessedImages');
-      if (mounted) {
-        setState(() {
-          final newCount = images.length;
-          if (!silent && newCount > _imageCount && _imageCount > 0) {
-            _showMessage('${newCount - _imageCount} new image(s) processed!');
-          }
-          _processedImages = images.cast<String>();
-          _imageCount = newCount;
-        });
-      }
-    } catch (e) {
-      if (!silent) {
-        debugPrint('Error loading processed images: $e');
-      }
-    }
-  }
-
-  Future<bool> _requestPermissions() async {
-    // Request basic permissions
-    Map<Permission, PermissionStatus> statuses = await [
-      Permission.storage,
-      Permission.notification,
-    ].request();
-
-    // Request manage external storage separately for Android 11+
-    if (Platform.isAndroid) {
-      final manageStorageStatus = await Permission.manageExternalStorage.request();
-      if (!manageStorageStatus.isGranted) {
-        _showPermissionDialog();
-        return false;
-      }
-    }
-
-    bool allGranted = statuses.values.every((status) => status.isGranted);
-
-    if (!allGranted) {
-      _showPermissionDialog();
-    }
-
-    return allGranted;
-  }
-
-  void _showPermissionDialog() {
-    showDialog(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Permissions Required'),
-        content: const Text(
-          'This app needs storage permissions to watch for new images. '
-              'Please grant all permissions in Settings.\n\n'
-              'For Android 11+, enable "All files access" permission.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('Cancel'),
-          ),
-          TextButton(
-            onPressed: () {
-              Navigator.pop(context);
-              openAppSettings();
-            },
-            child: const Text('Open Settings'),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Future<void> _startWatching() async {
-    setState(() => _isLoading = true);
-
-    try {
-      // final hasPermissions = await _requestPermissions();
-      // if (!hasPermissions) {
-      //   setState(() => _isLoading = false);
-      //   return;
-      // }
-
-      final folderPath = _pathController.text.trim();
-      if (folderPath.isEmpty) {
-        _showMessage('Please enter a folder path', isError: true);
-        setState(() => _isLoading = false);
-        return;
-      }
-
-      final folder = Directory(folderPath);
-      if (!await folder.exists()) {
-        _showMessage('Folder does not exist: $folderPath', isError: true);
-        setState(() => _isLoading = false);
-        return;
-      }
-
-      await platform.invokeMethod('startWatching', {'folderPath': folderPath});
-
-      setState(() {
-        _isWatching = true;
-        _isLoading = false;
-      });
-
-      _startAutoRefresh();
-      _showMessage('Started watching: ${folderPath.split('/').last}');
-    } catch (e) {
-      debugPrint('Error starting watch: $e');
-      _showMessage('Error: $e', isError: true);
-      setState(() => _isLoading = false);
-    }
-  }
-
-  Future<void> _stopWatching() async {
-    setState(() => _isLoading = true);
-
-    try {
-      await platform.invokeMethod('stopWatching');
-
-      setState(() {
-        _isWatching = false;
-        _isLoading = false;
-      });
-
-      _stopAutoRefresh();
-      _showMessage('Stopped watching folder');
-    } catch (e) {
-      debugPrint('Error stopping watch: $e');
-      _showMessage('Error: $e', isError: true);
-      setState(() => _isLoading = false);
-    }
-  }
-
-  Future<void> _clearImages() async {
-    try {
-      final deleted = await platform.invokeMethod('clearProcessedImages');
-      setState(() {
-        _processedImages.clear();
-        _imageCount = 0;
-      });
-      _showMessage('Cleared $deleted images');
-    } catch (e) {
-      debugPrint('Error clearing images: $e');
-      _showMessage('Error: $e', isError: true);
-    }
-  }
-
-  void _showMessage(String message, {bool isError = false}) {
-    if (!mounted) return;
+  void _showNewImageNotification(DSLRImage image) {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Row(
           children: [
-            Icon(
-              isError ? Icons.error_outline : Icons.check_circle_outline,
-              color: Colors.white,
+            Icon(Icons.camera_alt, color: Colors.white),
+            SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    'New ${image.sourceApp} photo',
+                    style: TextStyle(fontWeight: FontWeight.bold),
+                  ),
+                  Text(
+                    image.fileName,
+                    style: TextStyle(fontSize: 12),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ],
+              ),
             ),
-            const SizedBox(width: 8),
-            Expanded(child: Text(message)),
           ],
         ),
-        backgroundColor: isError ? Colors.red.shade700 : Colors.green.shade700,
-        behavior: SnackBarBehavior.floating,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+        backgroundColor: Colors.green[700],
+        duration: Duration(seconds: 4),
+        action: SnackBarAction(
+          label: 'View',
+          textColor: Colors.white,
+          onPressed: () => _showImageDetail(image),
+        ),
       ),
     );
-  }
-
-  void _selectFolder(String path) {
-    setState(() {
-      _pathController.text = path;
-    });
   }
 
   @override
   Widget build(BuildContext context) {
+    if (!_hasPermissions) {
+      return _buildPermissionScreen();
+    }
+
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Image Watche'),
-        elevation: 0,
+        title: Text('DSLR Images (${_images.length})'),
         actions: [
-          if (_processedImages.isNotEmpty)
-            IconButton(
-              icon: const Icon(Icons.delete_sweep),
-              tooltip: 'Clear all images',
-              onPressed: () => _showClearDialog(),
-            ),
           IconButton(
-            icon: const Icon(Icons.refresh),
-            tooltip: 'Refresh images',
-            onPressed: () => _loadProcessedImages(),
+            icon: Icon(_isServiceRunning ? Icons.stop : Icons.play_arrow),
+            tooltip: _isServiceRunning ? 'Stop Watching' : 'Start Watching',
+            onPressed: _isServiceRunning ? _stopWatcher : _startWatcher,
+          ),
+          IconButton(
+            icon: Icon(Icons.info_outline),
+            onPressed: _showInfoDialog,
           ),
         ],
+        bottom: PreferredSize(
+          preferredSize: Size.fromHeight(4.0),
+          child: _isServiceRunning
+              ? LinearProgressIndicator(
+            backgroundColor: Colors.transparent,
+            valueColor: AlwaysStoppedAnimation<Color>(Colors.green),
+            minHeight: 4,
+          )
+              : Container(height: 4, color: Colors.grey[300]),
+        ),
       ),
       body: Column(
         children: [
-
-          // Control Panel
-          _buildControlPanel(),
-
-          // Images Grid
+          _buildStatusBanner(),
           Expanded(
-            child: _buildImageGrid(),
+            child: _images.isEmpty ? _buildEmptyState() : _buildImageGrid(),
           ),
         ],
       ),
     );
   }
 
-
-  Widget _buildControlPanel() {
-    return Container(
-      margin: const EdgeInsets.symmetric(horizontal: 16),
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: Theme.of(context).cardColor,
-        borderRadius: BorderRadius.circular(16),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withOpacity(0.05),
-            blurRadius: 10,
-            offset: const Offset(0, 2),
-          ),
-        ],
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          const Text(
-            'Select Camera Folder',
-            style: TextStyle(
-              fontSize: 16,
-              fontWeight: FontWeight.bold,
+  Widget _buildPermissionScreen() {
+    return Scaffold(
+      appBar: AppBar(title: Text('DSLR Image Watcher')),
+      body: Center(
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(Icons.folder_off, size: 80, color: Colors.grey),
+            SizedBox(height: 24),
+            Text(
+              Platform.isIOS ? 'Photo Library Access Required' : 'Storage Permission Required',
+              style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
             ),
-          ),
-
-
-          const SizedBox(height: 16),
-
-          // Custom path input
-          TextField(
-            controller: _pathController,
-            decoration: InputDecoration(
-              labelText: 'Custom Path',
-              hintText: '/storage/emulated/0/DCIM/Camera',
-              border: const OutlineInputBorder(),
-              prefixIcon: const Icon(Icons.folder),
-              suffixIcon: IconButton(
-                icon: const Icon(Icons.help_outline),
-                onPressed: () => _showPathHelp(),
+            SizedBox(height: 12),
+            Padding(
+              padding: EdgeInsets.symmetric(horizontal: 40),
+              child: Text(
+                Platform.isIOS
+                    ? 'This app needs access to your photo library to detect images imported from DSLR camera apps'
+                    : 'This app needs storage permission to monitor DSLR camera folders',
+                textAlign: TextAlign.center,
+                style: TextStyle(color: Colors.grey[600]),
               ),
             ),
-            enabled: !_isWatching,
-            maxLines: 2,
-            minLines: 1,
-          ),
-
-          const SizedBox(height: 16),
-
-          // Start/Stop button
-          ElevatedButton.icon(
-            onPressed: _isLoading
-                ? null
-                : (_isWatching ? _stopWatching : _startWatching),
-            icon: _isLoading
-                ? const SizedBox(
-              width: 20,
-              height: 20,
-              child: CircularProgressIndicator(strokeWidth: 2),
-            )
-                : Icon(_isWatching ? Icons.stop : Icons.play_arrow),
-            label: Text(
-              _isLoading
-                  ? 'Processing...'
-                  : (_isWatching ? 'Stop Watching' : 'Start Watching'),
+            if (_statusMessage.isNotEmpty) ...[
+              SizedBox(height: 16),
+              Text(
+                _statusMessage,
+                style: TextStyle(color: Colors.orange[700], fontWeight: FontWeight.w500),
+              ),
+            ],
+            SizedBox(height: 32),
+            ElevatedButton.icon(
+              onPressed: () {
+                if (Platform.isIOS && _statusMessage.isNotEmpty) {
+                  openAppSettings();
+                } else {
+                  _checkAndRequestPermissions();
+                }
+              },
+              icon: Icon(Icons.settings),
+              label: Text(Platform.isIOS && _statusMessage.isNotEmpty ? 'Open Settings' : 'Grant Permission'),
+              style: ElevatedButton.styleFrom(
+                padding: EdgeInsets.symmetric(horizontal: 32, vertical: 16),
+              ),
             ),
-            style: ElevatedButton.styleFrom(
-              backgroundColor: _isWatching ? Colors.red : Colors.green,
-              foregroundColor: Colors.white,
-              padding: const EdgeInsets.symmetric(vertical: 16),
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(12),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildStatusBanner() {
+    return Container(
+      width: double.infinity,
+      padding: EdgeInsets.symmetric(vertical: 12, horizontal: 16),
+      color: _isServiceRunning ? Colors.green[50] : Colors.grey[200],
+      child: Row(
+        children: [
+          Icon(
+            _isServiceRunning ? Icons.check_circle : Icons.pause_circle,
+            color: _isServiceRunning ? Colors.green : Colors.grey,
+            size: 20,
+          ),
+          SizedBox(width: 12),
+          Expanded(
+            child: Text(
+              _statusMessage.isEmpty
+                  ? (_isServiceRunning
+                  ? (Platform.isIOS
+                  ? 'Monitoring photo library for DSLR imports...'
+                  : 'Monitoring DSLR folders for new images...')
+                  : 'Service paused - tap play to resume')
+                  : _statusMessage,
+              style: TextStyle(
+                color: _isServiceRunning ? Colors.green[900] : Colors.grey[700],
+                fontWeight: FontWeight.w500,
               ),
             ),
           ),
@@ -397,415 +355,367 @@ class _ImageWatcherPageState extends State<ImageWatcherPage> with WidgetsBinding
   }
 
   Widget _buildImageGrid() {
-    if (_processedImages.isEmpty) {
-      return Center(
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(
-              Icons.photo_library_outlined,
-              size: 80,
-              color: Colors.grey.shade400,
+    return GridView.builder(
+      padding: EdgeInsets.all(12),
+      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+        crossAxisCount: 3,
+        crossAxisSpacing: 12,
+        mainAxisSpacing: 12,
+        childAspectRatio: 0.75,
+      ),
+      itemCount: _images.length,
+      itemBuilder: (context, index) => _buildImageCard(_images[index]),
+    );
+  }
+
+  Widget _buildEmptyState() {
+    return Center(
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Icon(Icons.photo_camera, size: 80, color: Colors.grey[400]),
+          SizedBox(height: 24),
+          Text(
+            'No DSLR images yet',
+            style: TextStyle(fontSize: 22, fontWeight: FontWeight.w600, color: Colors.grey[700]),
+          ),
+          SizedBox(height: 12),
+          Padding(
+            padding: EdgeInsets.symmetric(horizontal: 60),
+            child: Text(
+              Platform.isIOS
+                  ? 'Import photos from Canon, Nikon, Sony or other DSLR camera apps to your photo library'
+                  : 'Import photos from Canon, Nikon, Sony or other DSLR camera apps',
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 14, color: Colors.grey[600], height: 1.5),
             ),
-            const SizedBox(height: 16),
-            Text(
-              'No processed images yet',
-              style: TextStyle(
-                fontSize: 18,
-                color: Colors.grey.shade600,
-                fontWeight: FontWeight.w500,
+          ),
+          SizedBox(height: 32),
+          Container(
+            padding: EdgeInsets.all(16),
+            margin: EdgeInsets.symmetric(horizontal: 40),
+            decoration: BoxDecoration(
+              color: Colors.blue[50],
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Column(
+              children: [
+                Text(
+                  'Supported Apps:',
+                  style: TextStyle(fontWeight: FontWeight.bold, color: Colors.blue[900]),
+                ),
+                SizedBox(height: 8),
+                Text(
+                  'Canon Camera Connect\nNikon SnapBridge\nSony Imaging Edge\nFujifilm Camera Remote\nand more...',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontSize: 12, color: Colors.blue[700]),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildImageCard(DSLRImage image) {
+    return Card(
+      elevation: 4,
+      clipBehavior: Clip.antiAlias,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      child: InkWell(
+        onTap: () => _showImageDetail(image),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Expanded(
+              child: Image.file(
+                File(image.processedPath),
+                fit: BoxFit.cover,
+                errorBuilder: (context, error, stackTrace) {
+                  return Container(
+                    color: Colors.grey[300],
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Icon(Icons.broken_image, color: Colors.grey, size: 32),
+                        SizedBox(height: 4),
+                        Text('Error', style: TextStyle(fontSize: 10, color: Colors.grey)),
+                      ],
+                    ),
+                  );
+                },
               ),
             ),
-            if (_isWatching) ...[
-              const SizedBox(height: 8),
-              Text(
-                'Waiting for new images...',
-                style: TextStyle(
-                  fontSize: 14,
-                  color: Colors.grey.shade500,
+            Container(
+              padding: EdgeInsets.all(8),
+              color: Colors.black87,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    image.sourceApp,
+                    style: TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.bold),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  SizedBox(height: 2),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Text(
+                        _formatTime(image.timestamp),
+                        style: TextStyle(color: Colors.white70, fontSize: 9),
+                      ),
+                      Text(
+                        image.getFormattedFileSize(),
+                        style: TextStyle(color: Colors.blue[300], fontSize: 9, fontWeight: FontWeight.w500),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _showImageDetail(DSLRImage image) {
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (context) => Scaffold(
+          backgroundColor: Colors.black,
+          appBar: AppBar(
+            title: Text(image.fileName),
+            backgroundColor: Colors.black87,
+            foregroundColor: Colors.white,
+          ),
+          body: Column(
+            children: [
+              Expanded(
+                child: InteractiveViewer(
+                  minScale: 0.5,
+                  maxScale: 4.0,
+                  child: Center(
+                    child: Image.file(
+                      File(image.originalPath),
+                      errorBuilder: (context, error, stackTrace) {
+                        return Image.file(File(image.processedPath));
+                      },
+                    ),
+                  ),
                 ),
               ),
-              const SizedBox(height: 24),
-              const CircularProgressIndicator(),
-            ] else ...[
-              const SizedBox(height: 16),
-              TextButton.icon(
-                onPressed: _startWatching,
-                icon: const Icon(Icons.play_arrow),
-                label: const Text('Start Watching'),
+              Container(
+                width: double.infinity,
+                padding: EdgeInsets.all(20),
+                color: Colors.grey[900],
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    _buildInfoRow(Icons.camera_alt, 'Source', image.sourceApp),
+                    SizedBox(height: 12),
+                    _buildInfoRow(Icons.access_time, 'Imported', _formatDateTime(image.timestamp)),
+                    SizedBox(height: 12),
+                    _buildInfoRow(Icons.insert_drive_file, 'File', image.fileName),
+                    SizedBox(height: 12),
+                    _buildInfoRow(Icons.storage, 'Size', image.getFormattedFileSize()),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildInfoRow(IconData icon, String label, String value) {
+    return Row(
+      children: [
+        Icon(icon, size: 18, color: Colors.white70),
+        SizedBox(width: 12),
+        Text('$label: ', style: TextStyle(color: Colors.white70, fontWeight: FontWeight.bold)),
+        Expanded(
+          child: Text(value, style: TextStyle(color: Colors.white), overflow: TextOverflow.ellipsis),
+        ),
+      ],
+    );
+  }
+
+  void _showInfoDialog() {
+    showDialog(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Row(
+          children: [
+            Icon(Icons.info, color: Colors.blue),
+            SizedBox(width: 12),
+            Text('About'),
+          ],
+        ),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              Platform.isIOS
+                  ? 'This app automatically detects DSLR photos in your photo library based on file size, resolution, and camera metadata.'
+                  : 'This app automatically detects and displays photos imported from DSLR cameras.',
+              style: TextStyle(height: 1.5),
+            ),
+            SizedBox(height: 16),
+            Text('Supported cameras:', style: TextStyle(fontWeight: FontWeight.bold)),
+            SizedBox(height: 8),
+            Text('• Canon (Camera Connect)\n• Nikon (SnapBridge)\n• Sony (Imaging Edge)\n• Fujifilm\n• Olympus\n• Panasonic\n• And more...'),
+            if (Platform.isIOS) ...[
+              SizedBox(height: 16),
+              Container(
+                padding: EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: Colors.blue[50],
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Text(
+                  'Images are detected based on high resolution (>12MP) and file size (>3MB).',
+                  style: TextStyle(fontSize: 12, color: Colors.blue[900]),
+                ),
               ),
             ],
           ],
         ),
-      );
-    }
-
-    return GridView.builder(
-      padding: const EdgeInsets.all(16),
-      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-        crossAxisCount: 3,
-        crossAxisSpacing: 12,
-        mainAxisSpacing: 12,
-      ),
-      itemCount: _processedImages.length,
-      itemBuilder: (context, index) {
-        final imagePath = _processedImages[index];
-        return GestureDetector(
-          onTap: () {
-            Navigator.push(
-              context,
-              MaterialPageRoute(
-                builder: (context) => FullImageView(
-                  imagePath: imagePath,
-                  allImages: _processedImages,
-                  initialIndex: index,
-                ),
-              ),
-            );
-          },
-          child: Hero(
-            tag: imagePath,
-            child: Container(
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(12),
-                boxShadow: [
-                  BoxShadow(
-                    color: Colors.black.withOpacity(0.1),
-                    blurRadius: 4,
-                    offset: const Offset(0, 2),
-                  ),
-                ],
-              ),
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(12),
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    Image.file(
-                      File(imagePath),
-                      fit: BoxFit.cover,
-                      errorBuilder: (context, error, stackTrace) {
-                        return Container(
-                          color: Colors.grey.shade300,
-                          child: const Icon(
-                            Icons.broken_image,
-                            size: 40,
-                          ),
-                        );
-                      },
-                    ),
-                    // Gradient overlay
-                    Positioned(
-                      bottom: 0,
-                      left: 0,
-                      right: 0,
-                      child: Container(
-                        padding: const EdgeInsets.all(4),
-                        decoration: BoxDecoration(
-                          gradient: LinearGradient(
-                            begin: Alignment.bottomCenter,
-                            end: Alignment.topCenter,
-                            colors: [
-                              Colors.black.withOpacity(0.6),
-                              Colors.transparent,
-                            ],
-                          ),
-                        ),
-                        child: Text(
-                          imagePath.split('/').last,
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 10,
-                            fontWeight: FontWeight.w500,
-                          ),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        );
-      },
-    );
-  }
-
-  void _showClearDialog() {
-    showDialog(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Clear All Images?'),
-        content: Text(
-          'This will delete all ${_processedImages.length} processed images. '
-              'This action cannot be undone.',
-        ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context),
-            child: const Text('Cancel'),
-          ),
-          TextButton(
-            onPressed: () {
-              Navigator.pop(context);
-              _clearImages();
-            },
-            style: TextButton.styleFrom(foregroundColor: Colors.red),
-            child: const Text('Clear All'),
+            child: Text('OK'),
           ),
         ],
       ),
     );
   }
 
-  void _showPathHelp() {
-    showDialog(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Common Folder Paths'),
-        content: SingleChildScrollView(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Text(
-                'Use these common paths or enter your own:',
-                style: TextStyle(fontWeight: FontWeight.bold),
-              ),
-              const SizedBox(height: 12),
-              ..._cameraFolders.map((folder) => Padding(
-                padding: const EdgeInsets.only(bottom: 8),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      folder['name']!,
-                      style: const TextStyle(fontWeight: FontWeight.w600),
-                    ),
-                    Text(
-                      folder['path']!,
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: Colors.grey.shade600,
-                      ),
-                    ),
-                  ],
-                ),
-              )),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('Close'),
-          ),
-        ],
-      ),
-    );
+  String _formatTime(DateTime time) {
+    final now = DateTime.now();
+    final diff = now.difference(time);
+
+    if (diff.inSeconds < 10) return 'Just now';
+    if (diff.inMinutes < 1) return '${diff.inSeconds}s ago';
+    if (diff.inMinutes < 60) return '${diff.inMinutes}m ago';
+    if (diff.inHours < 24) return '${diff.inHours}h ago';
+    if (diff.inDays < 7) return '${diff.inDays}d ago';
+    return '${time.day}/${time.month}/${time.year}';
   }
 
-  @override
-  void dispose() {
-    WidgetsBinding.instance.removeObserver(this);
-    _pathController.dispose();
-    _stopAutoRefresh();
-    super.dispose();
+  String _formatDateTime(DateTime time) {
+    return '${time.day}/${time.month}/${time.year} at ${time.hour}:${time.minute.toString().padLeft(2, '0')}';
   }
 }
 
-class FullImageView extends StatefulWidget {
-  final String imagePath;
-  final List<String> allImages;
-  final int initialIndex;
+class DSLRImageWatcher {
+  static const platform = MethodChannel('com.example.rpt/image_service');
+  static const EventChannel _eventChannel = EventChannel('com.example.rpt/image_events');
 
-  const FullImageView({
-    Key? key,
-    required this.imagePath,
-    required this.allImages,
-    required this.initialIndex,
-  }) : super(key: key);
+  final Function(DSLRImage) onNewImage;
+  StreamSubscription? _subscription;
 
-  @override
-  State<FullImageView> createState() => _FullImageViewState();
-}
+  DSLRImageWatcher({required this.onNewImage});
 
-class _FullImageViewState extends State<FullImageView> {
-  late PageController _pageController;
-  late int _currentIndex;
-
-  @override
-  void initState() {
-    super.initState();
-    _currentIndex = widget.initialIndex;
-    _pageController = PageController(initialPage: widget.initialIndex);
+  Future<void> setupListener() async {
+    _subscription = _eventChannel.receiveBroadcastStream().listen((dynamic event) {
+      if (event is Map) {
+        final image = DSLRImage.fromMap(Map<String, dynamic>.from(event));
+        onNewImage(image);
+      }
+    });
   }
 
-  void _shareImage() {
-    // Implement share functionality if needed
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Share functionality not implemented')),
-    );
-  }
+  Future<void> startWatching() async {
+    try {
+      await platform.invokeMethod('startService');
+      await setupListener();
+      await Future.delayed(Duration(milliseconds: 200));
 
-  void _deleteImage() async {
-    final confirm = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Delete Image?'),
-        content: const Text('Are you sure you want to delete this image?'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('Cancel'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(context, true),
-            style: TextButton.styleFrom(foregroundColor: Colors.red),
-            child: const Text('Delete'),
-          ),
-        ],
-      ),
-    );
-
-    if (confirm == true && mounted) {
-      try {
-        final file = File(widget.allImages[_currentIndex]);
-        await file.delete();
-
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('Image deleted')),
-          );
-          Navigator.pop(context);
-        }
-      } catch (e) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('Error deleting image: $e')),
-          );
+      final List<dynamic>? pending = await platform.invokeMethod('getPendingImages');
+      if (pending != null) {
+        for (var map in pending) {
+          final image = DSLRImage.fromMap(Map<String, dynamic>.from(map));
+          onNewImage(image);
         }
       }
+
+      print('DSLR Image Watcher started successfully');
+    } catch (e) {
+      print('Error starting DSLR Image Watcher: $e');
     }
   }
 
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: Colors.black,
-      appBar: AppBar(
-        backgroundColor: Colors.black,
-        foregroundColor: Colors.white,
-        title: Text(
-          '${_currentIndex + 1} of ${widget.allImages.length}',
-          style: const TextStyle(fontSize: 16),
-        ),
-        actions: [
-          IconButton(
-            icon: const Icon(Icons.share),
-            onPressed: _shareImage,
-          ),
-          IconButton(
-            icon: const Icon(Icons.delete),
-            onPressed: _deleteImage,
-          ),
-        ],
-      ),
-      body: Stack(
-        children: [
-          PageView.builder(
-            controller: _pageController,
-            onPageChanged: (index) {
-              setState(() {
-                _currentIndex = index;
-              });
-            },
-            itemCount: widget.allImages.length,
-            itemBuilder: (context, index) {
-              return Center(
-                child: Hero(
-                  tag: widget.allImages[index],
-                  child: InteractiveViewer(
-                    minScale: 0.5,
-                    maxScale: 4.0,
-                    child: Image.file(
-                      File(widget.allImages[index]),
-                      errorBuilder: (context, error, stackTrace) {
-                        return const Center(
-                          child: Icon(
-                            Icons.broken_image,
-                            color: Colors.white,
-                            size: 64,
-                          ),
-                        );
-                      },
-                    ),
-                  ),
-                ),
-              );
-            },
-          ),
+  Future<void> stopWatching() async {
+    try {
+      await platform.invokeMethod('stopService');
+      await _subscription?.cancel();
+      _subscription = null;
+    } catch (e) {
+      print('Error stopping service: $e');
+    }
+  }
 
-          // Image info overlay
-          Positioned(
-            bottom: 0,
-            left: 0,
-            right: 0,
-            child: Container(
-              padding: const EdgeInsets.all(16),
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.bottomCenter,
-                  end: Alignment.topCenter,
-                  colors: [
-                    Colors.black.withOpacity(0.8),
-                    Colors.transparent,
-                  ],
-                ),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    widget.allImages[_currentIndex].split('/').last,
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 14,
-                      fontWeight: FontWeight.w500,
-                    ),
-                  ),
-                  const SizedBox(height: 4),
-                  FutureBuilder<FileStat>(
-                    future: File(widget.allImages[_currentIndex]).stat(),
-                    builder: (context, snapshot) {
-                      if (snapshot.hasData) {
-                        final size = (snapshot.data!.size / 1024).toStringAsFixed(1);
-                        return Text(
-                          'Size: $size KB',
-                          style: TextStyle(
-                            color: Colors.white.withOpacity(0.7),
-                            fontSize: 12,
-                          ),
-                        );
-                      }
-                      return const SizedBox.shrink();
-                    },
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ],
-      ),
+  void dispose() {
+    _subscription?.cancel();
+    _subscription = null;
+  }
+}
+
+class DSLRImage {
+  final String originalPath;
+  final String processedPath;
+  final String fileName;
+  final DateTime timestamp;
+  final String sourceApp;
+  late final int fileSize;
+
+  DSLRImage({
+    required this.originalPath,
+    required this.processedPath,
+    required this.fileName,
+    required this.timestamp,
+    required this.sourceApp,
+  }) {
+    try {
+      final file = File(originalPath);
+      fileSize = file.existsSync() ? file.lengthSync() : 0;
+    } catch (e) {
+      fileSize = 0;
+    }
+  }
+
+  factory DSLRImage.fromMap(Map<String, dynamic> map) {
+    return DSLRImage(
+      originalPath: map['originalPath'] ?? '',
+      processedPath: map['processedPath'] ?? '',
+      fileName: map['fileName'] ?? '',
+      timestamp: DateTime.fromMillisecondsSinceEpoch(map['timestamp'] ?? 0),
+      sourceApp: map['sourceApp'] ?? 'Unknown',
     );
   }
 
-  @override
-  void dispose() {
-    _pageController.dispose();
-    super.dispose();
+  String getFormattedFileSize() {
+    if (fileSize == 0) return 'Unknown';
+
+    const kb = 1024;
+    const mb = kb * 1024;
+    const gb = mb * 1024;
+
+    if (fileSize >= gb) {
+      return '${(fileSize / gb).toStringAsFixed(2)} GB';
+    } else if (fileSize >= mb) {
+      return '${(fileSize / mb).toStringAsFixed(2)} MB';
+    } else if (fileSize >= kb) {
+      return '${(fileSize / kb).toStringAsFixed(2)} KB';
+    } else {
+      return '$fileSize B';
+    }
   }
 }
