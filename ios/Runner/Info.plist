@@ -47,24 +47,24 @@
 	<true/>
 
 	<key>NSPhotoLibraryUsageDescription</key>
-        <string>This app monitors your photo library to detect images imported from DSLR cameras via Canon Camera Connect, Nikon SnapBridge, Sony Imaging Edge, and other camera apps - even when the app is closed.</string>
+    <string>This app monitors your photo library to detect images imported from DSLR cameras via Canon Camera Connect, Nikon SnapBridge, Sony Imaging Edge, and other camera apps - even when the app is closed.</string>
 
-        <key>NSPhotoLibraryAddUsageDescription</key>
-        <string>This app needs to save processed versions of DSLR images to your photo library.</string>
+    <key>NSPhotoLibraryAddUsageDescription</key>
+    <string>This app needs to save processed versions of DSLR images to your photo library.</string>
 
-        <!-- Background Modes for monitoring -->
-        <key>UIBackgroundModes</key>
-        <array>
-            <string>fetch</string>
-            <string>processing</string>
-            <string>remote-notification</string>
-        </array>
+    <!-- Background Modes for monitoring -->
+    <key>UIBackgroundModes</key>
+    <array>
+        <string>fetch</string>
+         <string>processing</string>
+         <string>remote-notification</string>
+    </array>
 
-        <!-- Background Task Identifiers (iOS 13+) -->
-        <key>BGTaskSchedulerPermittedIdentifiers</key>
-        <array>
-            <string>com.example.rpt.imagewatch</string>
-        </array>
+    <!-- Background Task Identifiers (iOS 13+) -->
+    <key>BGTaskSchedulerPermittedIdentifiers</key>
+    <array>
+        <string>com.example.rpt.imagewatch</string>
+    </array>
 
         <!-- Allow app to run in background -->
         <key>UIApplicationExitsOnSuspend</key>

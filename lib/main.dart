@@ -53,20 +53,30 @@ class _DSLRImageWatcherHomeState extends State<DSLRImageWatcherHome> with Widget
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed && _isServiceRunning) {
-      // App returned to foreground, check for new images
-      _loadPendingImages();
+    // if (state == AppLifecycleState.resumed && _isServiceRunning) {
+    //   // App returned to foreground, check for new images
+    //   _loadPendingImages();
+    // }
+    if (state == AppLifecycleState.resumed&& _isServiceRunning) {
+      // App returned to foreground
+      print('🔄 App resumed, loading pending images...');
+
+      // Give iOS a moment to process any pending photo library changes
+      Future.delayed(Duration(milliseconds: 500), () {
+        _loadPendingImages();
+      });
     }
   }
 
   Future<void> _checkAndRequestPermissions() async {
-    bool granted = false;
+    bool granted = true;
 
     if (Platform.isAndroid) {
       granted = await _requestAndroidPermissions();
-    } else if (Platform.isIOS) {
-      granted = await _requestIOSPermissions();
     }
+    // else if (Platform.isIOS) {
+    //   granted = await _requestIOSPermissions();
+    // }
 
     setState(() {
       _hasPermissions = granted;
@@ -103,35 +113,150 @@ class _DSLRImageWatcherHomeState extends State<DSLRImageWatcherHome> with Widget
 
     return false;
   }
-
-  Future<bool> _requestIOSPermissions() async {
-    // iOS: Request photo library permission
-    var status = await Permission.photos.request();
-
-    if (status.isDenied || status.isPermanentlyDenied) {
-      // Show alert to open settings
-      setState(() {
-        _statusMessage = 'Please enable Photo Library access in Settings';
-      });
-      return false;
+  Future<void> _forceRescan() async {
+    print('🔄 Triggering force rescan...');
+    try {
+      await DSLRImageWatcher.platform.invokeMethod('forceRescan');
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Rescanning albums...')),
+      );
+      await Future.delayed(Duration(seconds: 1));
+      await _loadPendingImages();
+    } catch (e) {
+      print('Error during force rescan: $e');
     }
+  }
 
-    return status.isGranted || status.isLimited;
+  Future<void> _resetAndRescan() async {
+    print('🔄 Resetting last processed date and rescanning...');
+    try {
+      await DSLRImageWatcher.platform.invokeMethod('resetLastProcessed');
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Reset complete, rescanning last 30 days...')),
+      );
+      await Future.delayed(Duration(seconds: 2));
+      await _loadPendingImages();
+    } catch (e) {
+      print('Error during reset: $e');
+    }
+  }
+  // Future<bool> _requestIOSPermissions() async {
+  //   // iOS: Request photo library permission
+  //   var status = await Permission.photos.request();
+  //
+  //   if (status.isDenied || status.isPermanentlyDenied) {
+  //     // Show alert to open settings
+  //     setState(() {
+  //       _statusMessage = 'Please enable Photo Library access in Settings';
+  //     });
+  //     return false;
+  //   }
+
+  //   return status.isGranted || status.isLimited;
+  // }
+
+  // Future<void> _initializeWatcher() async {
+  //   bool running = false;
+  //   try {
+  //     running = await DSLRImageWatcher.platform.invokeMethod('checkServiceRunning') ?? false;
+  //   } catch (e) {
+  //     print('Error checking service running: $e');
+  //   }
+  //
+  //   _watcher = DSLRImageWatcher(
+  //     onNewImage: (image) {
+  //       setState(() {
+  //         if (!_images.any((img) => img.originalPath == image.originalPath)) {
+  //           _images.insert(0, image);
+  //         }
+  //       });
+  //       _showNewImageNotification(image);
+  //     },
+  //   );
+  //
+  //   setState(() {
+  //     _isServiceRunning = running;
+  //   });
+  //
+  //   if (!running) {
+  //     await _startWatcher();
+  //   } else {
+  //     await _watcher.setupListener();
+  //     await Future.delayed(Duration(milliseconds: 200));
+  //     await _loadPendingImages();
+  //   }
+  // }
+// Key fixes for the Flutter side:
+
+  // @override
+  // void didChangeAppLifecycleState(AppLifecycleState state) {
+  //   print('📱 App state changed to: $state');
+  //
+  //
+  // }
+
+  Future<void> _loadPendingImages() async {
+    try {
+      print('🔍 Requesting pending images from native side...');
+      final List<dynamic>? pendingList = await DSLRImageWatcher.platform
+          .invokeMethod('getPendingImages');
+
+      if (pendingList != null && pendingList.isNotEmpty) {
+        print('✅ Loading ${pendingList.length} pending images');
+        setState(() {
+          for (var imageMap in pendingList) {
+            final image = DSLRImage.fromMap(
+                Map<String, dynamic>.from(imageMap));
+            // Check for duplicates using both original path and timestamp
+            final isDuplicate = _images.any((img) =>
+            img.originalPath == image.originalPath ||
+                (img.fileName == image.fileName &&
+                    img.timestamp
+                        .difference(image.timestamp)
+                        .abs()
+                        .inSeconds < 2)
+            );
+
+            if (!isDuplicate) {
+              _images.insert(0, image);
+            }
+          }
+
+          // Sort by timestamp descending
+          _images.sort((a, b) => b.timestamp.compareTo(a.timestamp));
+        });
+      } else {
+        print('ℹ️ No pending images found');
+      }
+    } catch (e) {
+      print('❌ Error loading pending images: $e');
+    }
   }
 
   Future<void> _initializeWatcher() async {
     bool running = false;
     try {
       running = await DSLRImageWatcher.platform.invokeMethod('checkServiceRunning') ?? false;
+      print('🔍 Service running status: $running');
     } catch (e) {
-      print('Error checking service running: $e');
+      print('❌ Error checking service running: $e');
     }
 
     _watcher = DSLRImageWatcher(
       onNewImage: (image) {
+        print('🆕 New image received: ${image.fileName}');
         setState(() {
-          if (!_images.any((img) => img.originalPath == image.originalPath)) {
+          // More robust duplicate check
+          final isDuplicate = _images.any((img) =>
+          img.originalPath == image.originalPath ||
+              (img.fileName == image.fileName &&
+                  img.timestamp.difference(image.timestamp).abs().inSeconds < 2)
+          );
+
+          if (!isDuplicate) {
             _images.insert(0, image);
+            // Sort to maintain chronological order
+            _images.sort((a, b) => b.timestamp.compareTo(a.timestamp));
           }
         });
         _showNewImageNotification(image);
@@ -142,34 +267,36 @@ class _DSLRImageWatcherHomeState extends State<DSLRImageWatcherHome> with Widget
       _isServiceRunning = running;
     });
 
-    if (!running) {
-      await _startWatcher();
-    } else {
+    if (running) {
+      print('✅ Service already running, setting up listener and loading images...');
       await _watcher.setupListener();
-      await Future.delayed(Duration(milliseconds: 200));
+      // Load pending images after a short delay
+      await Future.delayed(Duration(milliseconds: 500));
       await _loadPendingImages();
+    } else {
+      print('▶️ Starting new watcher service...');
+      await _startWatcher();
     }
   }
-
-  Future<void> _loadPendingImages() async {
-    try {
-      final List<dynamic>? pendingList = await DSLRImageWatcher.platform.invokeMethod('getPendingImages');
-
-      if (pendingList != null && pendingList.isNotEmpty) {
-        print('Loading ${pendingList.length} pending images');
-        setState(() {
-          for (var imageMap in pendingList) {
-            final image = DSLRImage.fromMap(Map<String, dynamic>.from(imageMap));
-            if (!_images.any((img) => img.originalPath == image.originalPath)) {
-              _images.insert(0, image);
-            }
-          }
-        });
-      }
-    } catch (e) {
-      print('Error loading pending images: $e');
-    }
-  }
+  // Future<void> _loadPendingImages() async {
+  //   try {
+  //     final List<dynamic>? pendingList = await DSLRImageWatcher.platform.invokeMethod('getPendingImages');
+  //
+  //     if (pendingList != null && pendingList.isNotEmpty) {
+  //       print('Loading ${pendingList.length} pending images');
+  //       setState(() {
+  //         for (var imageMap in pendingList) {
+  //           final image = DSLRImage.fromMap(Map<String, dynamic>.from(imageMap));
+  //           if (!_images.any((img) => img.originalPath == image.originalPath)) {
+  //             _images.insert(0, image);
+  //           }
+  //         }
+  //       });
+  //     }
+  //   } catch (e) {
+  //     print('Error loading pending images: $e');
+  //   }
+  // }
 
   Future<void> _startWatcher() async {
     await _watcher.startWatching();
@@ -237,6 +364,17 @@ class _DSLRImageWatcherHomeState extends State<DSLRImageWatcherHome> with Widget
       appBar: AppBar(
         title: Text('DSLR Images (${_images.length})'),
         actions: [
+          // Add these debug buttons
+          IconButton(
+            icon: Icon(Icons.refresh),
+            tooltip: 'Force Rescan',
+            onPressed: _forceRescan,
+          ),
+          IconButton(
+            icon: Icon(Icons.restore),
+            tooltip: 'Reset & Rescan (30 days)',
+            onPressed: _resetAndRescan,
+          ),
           IconButton(
             icon: Icon(_isServiceRunning ? Icons.stop : Icons.play_arrow),
             tooltip: _isServiceRunning ? 'Stop Watching' : 'Start Watching',
@@ -247,16 +385,7 @@ class _DSLRImageWatcherHomeState extends State<DSLRImageWatcherHome> with Widget
             onPressed: _showInfoDialog,
           ),
         ],
-        bottom: PreferredSize(
-          preferredSize: Size.fromHeight(4.0),
-          child: _isServiceRunning
-              ? LinearProgressIndicator(
-            backgroundColor: Colors.transparent,
-            valueColor: AlwaysStoppedAnimation<Color>(Colors.green),
-            minHeight: 4,
-          )
-              : Container(height: 4, color: Colors.grey[300]),
-        ),
+        // ... rest of your AppBar
       ),
       body: Column(
         children: [
